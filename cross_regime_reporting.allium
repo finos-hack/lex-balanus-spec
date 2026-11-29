@@ -1,0 +1,147 @@
+-- allium: 3
+--
+-- WORKED EXAMPLE — cross-regime reporting "sludge" for a single OTC
+-- interest-rate swap that is reportable under BOTH UK MiFIR (transaction
+-- reporting) and UK EMIR (trade reporting).
+--
+-- Purpose: show how `allium analyse` turns four classes of reporting sludge
+-- into machine-checkable diagnostics instead of hand-maintained spreadsheets:
+--
+--   (1) REDUNDANT    one economic event generating two parallel reports
+--   (2) DUPLICATIVE  one source field re-derived into many destination fields
+--   (3) CONFLICTING  one concept, divergent definitions across regimes
+--   (4) OBSOLETE     a reporting branch whose precondition can never hold
+--
+-- This is illustrative Allium v3, written to be reviewed and then validated
+-- in the user's environment with:
+--     allium check   cross_regime_reporting.allium
+--     allium analyse cross_regime_reporting.allium
+-- ===========================================================================
+
+
+-- ---------------------------------------------------------------------------
+-- CANONICAL ECONOMIC MODEL
+-- The trade is described ONCE. Each regime's report is a projection over this
+-- single source of truth, so every regime field is traceable to its origin.
+-- ---------------------------------------------------------------------------
+
+entity DerivativeTrade {
+    asset_class: rates | credit | equity | fx | commodity
+    venue:       uk_venue | eu_venue | otc
+
+    counterparty_lei: LEI
+    notional:         Decimal
+    executed_at:      Timestamp        -- captured at full microsecond precision
+
+    uti: UTI                            -- unique trade identifier (shared key)
+
+    reportable_mifir: Boolean
+    reportable_emir:  Boolean
+
+    invariant NonNegativeNotional { this.notional >= 0 }
+}
+
+
+-- ---------------------------------------------------------------------------
+-- REGIME PROJECTIONS
+-- (2) DUPLICATIVE: counterparty_lei and notional are each re-expressed as a
+--     separate regime field, all derived from the one canonical source field.
+--     `allium model` lists every destination per source, exposing the overlap.
+-- (3) CONFLICTING: execution time is the SAME economic concept but MiFIR
+--     defines it to the second and EMIR to the microsecond. Because both
+--     derive from the same source, this is a definitional conflict, not a
+--     data difference.
+-- ---------------------------------------------------------------------------
+
+entity MiFIRReport {
+    trade: DerivativeTrade
+
+    -- MiFIR RTS 22 field 28: execution date/time, truncated to the second
+    execution_timestamp: Timestamp = trade.executed_at.truncate(second)
+
+    buyer_lei:       LEI     = trade.counterparty_lei
+    notional_amount: Decimal = trade.notional
+}
+
+entity EMIRReport {
+    trade: DerivativeTrade
+
+    -- EMIR Refit field: execution timestamp, retained to the microsecond
+    execution_timestamp: Timestamp = trade.executed_at.truncate(microsecond)
+
+    counterparty_id: LEI     = trade.counterparty_lei
+    notional:        Decimal = trade.notional
+}
+
+
+-- ---------------------------------------------------------------------------
+-- RECONCILIATION VIEW
+-- Invariants assert that the two regimes agree on shared concepts. Under
+-- `allium analyse`, ConsistentExecutionTime is EXPECTED TO FAIL — that failure
+-- is the machine-checked evidence of a conflicting definition (sludge type 3).
+-- ConsistentCounterpartyId holds, confirming a clean duplicate (type 2): same
+-- value, two field names — a harmonisation (renaming) candidate, not a conflict.
+-- ---------------------------------------------------------------------------
+
+entity CrossRegimeReconciliation {
+    trade: DerivativeTrade
+    mifir: MiFIRReport for this trade
+    emir:  EMIRReport  for this trade
+
+    invariant ConsistentExecutionTime {
+        this.mifir.execution_timestamp = this.emir.execution_timestamp
+    }
+    invariant ConsistentCounterpartyId {
+        this.mifir.buyer_lei = this.emir.counterparty_id
+    }
+}
+
+
+-- ---------------------------------------------------------------------------
+-- (1) REDUNDANT REPORTING
+-- A single execution event fires two rules that create two reports for two
+-- destinations. Data-flow analysis traces both report chains back to the one
+-- TradeExecuted event — the structural signature of dual reporting.
+-- ---------------------------------------------------------------------------
+
+rule ReportToMiFIR {
+    when:     TradeExecuted(trade)
+    requires: trade.reportable_mifir = true
+    requires: trade.venue = uk_venue
+    ensures:
+        let report = MiFIRReport.created(trade: trade)
+        SubmittedToFCA(report: report)
+}
+
+rule ReportToEMIR {
+    when:     TradeExecuted(trade)
+    requires: trade.reportable_emir = true
+    ensures:
+        let report = EMIRReport.created(trade: trade)
+        SubmittedToTradeRepository(report: report)
+}
+
+
+-- ---------------------------------------------------------------------------
+-- (4) OBSOLETE / DEAD-END BRANCH
+-- Post FCA scope-narrowing (CP25/32), MiFIR transaction reporting no longer
+-- applies to instruments traded only on EU venues. NarrowMiFIRScope forces
+-- such trades non-reportable, so ReportEUVenueMiFIR can never satisfy both of
+-- its preconditions at once. Reachability analysis flags it as unreachable —
+-- a spent provision safe to repeal.
+-- ---------------------------------------------------------------------------
+
+rule NarrowMiFIRScope {
+    when:     TradeExecuted(trade)
+    requires: trade.venue = eu_venue
+    ensures:  trade.reportable_mifir = false
+}
+
+rule ReportEUVenueMiFIR {
+    when:     TradeExecuted(trade)
+    requires: trade.venue = eu_venue
+    requires: trade.reportable_mifir = true   -- unreachable after NarrowMiFIRScope
+    ensures:
+        let report = MiFIRReport.created(trade: trade)
+        SubmittedToFCA(report: report)
+}

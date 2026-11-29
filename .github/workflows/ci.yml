@@ -1,0 +1,32 @@
+# Checks that every JSON fixture parses. Contributions also need a DCO sign-off on
+# every commit (see CONTRIBUTING.md); FINOS checks that with its DCO bot.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: JSON fixtures parse
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys
+          bad = []
+          for p in sorted(pathlib.Path(".").rglob("*.json")):
+              try:
+                  json.loads(p.read_text(encoding="utf-8"))
+              except Exception as e:
+                  bad.append(f"{p}: {e}")
+          print("\n".join(bad) or "all JSON fixtures parse")
+          sys.exit(1 if bad else 0)
+          PY

@@ -1,0 +1,4 @@
+# OS and editor cruft
+.DS_Store
+*.bak
+*.swp
